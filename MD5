@@ -1,4 +1,4 @@
-269776587799cad40d8e393de4a479bb *DESCRIPTION
+4169199ef030c0dab3d5c9dda063e95a *DESCRIPTION
 dae215b5628f0b5d1fbb2cffcd71e15e *LICENSE
 7a90d17dc4578a613c942ca847a641ad *NAMESPACE
 d840d15ece280d326f35f574c3bdc300 *R/adult_ready_small.R
@@ -15,7 +15,7 @@ cbc59b7b499efcb79fe470913441b5a9 *README.md
 08573df15c64e9d099292b14df94e02e *data/adult_ready_small.rda
 d1de6edee91b4a5bccf0a51d65162653 *inst/doc/introduction-to-fairGATE.R
 9979795b13142a18ea82bb25a03be9f3 *inst/doc/introduction-to-fairGATE.Rmd
-4169db7fb5a76354c1c0b8b9997f2d0a *inst/doc/introduction-to-fairGATE.html
+e98c71063818f39ab1b990f3128f346f *inst/doc/introduction-to-fairGATE.html
 b43a96442f31cf70ab956c4df0c02ec0 *man/adult_ready_small.Rd
 c533fe8e47dcac08813e44ecce60473f *man/analyse_experts.Rd
 d4dea7e78415c88e308259d56c984615 *man/analyse_gnn_results.Rd

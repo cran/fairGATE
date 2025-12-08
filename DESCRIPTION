@@ -1,8 +1,14 @@
 Package: fairGATE
 Title: Fair Gated Algorithm for Targeted Equity
-Version: 0.1.0
+Version: 0.1.1
 Authors@R: 
-    person("Rhys", "Holland", , "rhys.holland@icloud.com", role = c("aut", "cre"))
+    c(
+      person("Rhys", "Holland", email = "rhys.holland@icloud.com",
+             role = c("aut", "cre")),
+      person("Raquel", "Iniesta", 
+             email = "raquel.iniesta@kcl.ac.uk",
+             role = "aut")
+    )
 Description: Tools for training and analysing fairness-aware gated neural 
     networks for subgroup-aware prediction and interpretation in clinical datasets. 
     Methods draw on prior work in mixture-of-experts neural networks by
@@ -24,8 +30,9 @@ SystemRequirements: Optional 'LibTorch' backend; install via
         torch::install_torch().
 LazyData: true
 NeedsCompilation: no
-Packaged: 2025-11-14 12:36:41 UTC; rhysholland
-Author: Rhys Holland [aut, cre]
+Packaged: 2025-12-08 12:27:22 UTC; rhysholland
+Author: Rhys Holland [aut, cre],
+  Raquel Iniesta [aut]
 Maintainer: Rhys Holland <rhys.holland@icloud.com>
 Repository: CRAN
-Date/Publication: 2025-11-19 19:00:14 UTC
+Date/Publication: 2025-12-08 13:00:12 UTC
