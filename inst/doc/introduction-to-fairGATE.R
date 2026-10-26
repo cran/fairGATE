@@ -1,154 +1,74 @@
-## ----include=FALSE------------------------------------------------------------
-knitr::opts_chunk$set(
-  collapse = TRUE,
-  comment = "#>",
-  fig.width = 7,
-  fig.height = 5,
-  error = TRUE 
-)
+## ----setup, include = FALSE---------------------------------------------------
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.width = 6, fig.height = 4)
+has_torch <- requireNamespace("torch", quietly = TRUE) &&
+  isTRUE(tryCatch(torch::torch_is_installed(), error = function(e) FALSE))
+has_xgb <- requireNamespace("xgboost", quietly = TRUE) &&
+  utils::packageVersion("xgboost") >= "3.1.0"
+run_all <- has_torch && has_xgb
+if (has_torch) torch::torch_set_num_threads(1L)
 
-## -----------------------------------------------------------------------------
+## ----data---------------------------------------------------------------------
 library(fairGATE)
-library(dplyr)
-library(readxl)
-
-# Loading the UCI Adult Dataset
-
 data("adult_ready_small", package = "fairGATE")
-adult_data <- adult_ready_small
+d <- adult_ready_small
+y <- d$income
+group <- as.integer(d$sex == "Female")        # 0 = male (reference), 1 = female
+X <- as.matrix(d[, setdiff(names(d), c("income", "sex"))])
+dim(X)
+table(sex = group, income = y)
 
-adult <- adult_data %>%
-  mutate(
-    across(where(is.character), ~ trimws(.x)),
-    income = as.integer(income)
-  )
+## ----base, eval = has_xgb-----------------------------------------------------
+set.seed(2024)
+test <- sort(sample(nrow(X), 200))
+train <- setdiff(seq_len(nrow(X)), test)
+b <- fairgate_base_learner(X, y, "binomial", train = train, test = test,
+                           base_learner = "xgboost",
+                           params = list(nrounds = 150, eta = 0.05, max_depth = 3))
+b
 
-## -----------------------------------------------------------------------------
+## ----base-disp, eval = has_xgb------------------------------------------------
+thr <- stats::quantile(b$test, 1 - mean(y[train]), names = FALSE)
+fairgate_group_disparity(y[test], b$test, group[test], reference = 0,
+                         family = "binomial", threshold = thr)$per_group
 
-# Dropping unwanted cols (i.e. numeric cols and those with high multicolinearity)
-cols_to_drop <- c("subjectid", "Row.names")
+## ----fit, eval = run_all------------------------------------------------------
+fit <- fairgate(X, y, group, family = "binomial", reference_group = 0,
+                splits = list(list(train = train, test = test)),
+                base_params = list(nrounds = 150, eta = 0.05, max_depth = 3),
+                n_draws = 4, epochs = 60, interval_reps = 3, interval_epochs = 5)
+fit
 
-#  Ensure to perform other preprocessing steps such as one-hot endoing etc
+## ----search, eval = run_all---------------------------------------------------
+fit$search[, c("config_id", "coupling", "penalty", "lambda", "intervention_cost",
+               "perf", "worst", "selected")]
 
-# Fully prepared data goes here
-
-prepared <- fairGATE::prepare_data(
-  data          = adult,
-  outcome_var   = "income",
-  group_var     = "sex",
-  cols_to_remove= cols_to_drop
-)
-
-## ----include = FALSE----------------------------------------------------------
-# --- Safety block: clean any non-finite or zero-variance columns before training ---
-
-X <- prepared$X
-
-fix_col <- function(x) {
-  x[!is.finite(x)] <- NA
-  if (all(is.na(x))) return(rep(0, length(x)))
-  x[is.na(x)] <- stats::median(x, na.rm = TRUE)
-  x
+## ----after, eval = run_all----------------------------------------------------
+p <- fit$predictions
+cmp <- function(score) {
+  t <- stats::quantile(score, 1 - mean(y[train]), names = FALSE)
+  fairgate_group_disparity(p$y, score, p$group, reference = 0,
+                           family = "binomial", threshold = t)$worst
 }
+c(base = cmp(p$base), fairGATE = cmp(p$pred))
 
-# Replace any non-finite values
-bad <- colSums(!is.finite(X)) > 0
-if (any(bad)) X[, bad] <- apply(X[, bad, drop = FALSE], 2, fix_col)
+## ----export, eval = run_all---------------------------------------------------
+ex <- fairgate_export(fit)
+head(ex[, c("row", "group", "base", "pred", "adjustment", "base_weight",
+            "adj_lo", "adj_hi", "interval_excludes_zero")])
 
-# Drop zero-variance columns (these can cause NaNs on scaling)
-zv <- apply(X, 2, function(v) sd(v, na.rm = TRUE) == 0)
-if (any(zv)) X <- X[, !zv, drop = FALSE]
+## ----by-group, eval = run_all-------------------------------------------------
+aggregate(cbind(abs_adjustment = abs(adjustment), base_weight,
+                stable = interval_excludes_zero) ~ group, data = ex, FUN = mean)
 
-# Update prepared object
-prepared$X <- X
-prepared$feature_names <- colnames(X)
-
-# Quick sanity check
-stopifnot(sum(!is.finite(prepared$X)) == 0, ncol(prepared$X) > 0)
-
-## ----train-demo, results='hide', message=FALSE, warning=FALSE-----------------
-# Train a small Gated Neural Network
-trained_model <- fairGATE::train_gnn(
-  prepared_data = prepared,
-  run_tuning    = FALSE,     # skip tuning for speed
-  best_params   = list(
-    lr = 0.01,
-    hidden_dim = 16,
-    dropout_rate = 0.1,
-    lambda = 0.0,
-    temperature = 1.0
-  ),
-  num_repeats   = 2,         # very short repeated split
-  epochs        = 20,        # fast CRAN-safe runtime
-  verbose       = FALSE
-)
-
-## -----------------------------------------------------------------------------
-
-# Run basic analysis
-basic_analyses <- analyse_gnn_results(
-  gnn_results = trained_model,
-  prepared_data = prepared
-)
-
-# --- View all plots from the basic analysis ---
-cat("## ROC Curve\n")
-print(basic_analyses$roc_plot)
-
-cat("\n## Calibration Plot\n")
-print(basic_analyses$calibration_plot)
-
-cat("\n## Gate Weight Distribution\n")
-print(basic_analyses$gate_density_plot)
-
-cat("\n## Gate Entropy Distribution\n")
-print(basic_analyses$entropy_density_plot)
-
-## -----------------------------------------------------------------------------
-exp_res <- analyse_experts(
-  gnn_results     = trained_model,   # from train_gnn()
-  prepared_data   = prepared,        # from prepare_data()
-  top_n_features  = 15,              # number of top features to visualise
-  verbose         = TRUE
-)
-
-# View the main objects returned
-names(exp_res)
-#> [1] "all_weights"          "means_by_group_wide" 
-#> [3] "pairwise_differences" "difference_plot"     
-#> [5] "multi_group_plot"     "top_features_multi"
-
-# View first few feature importances
-head(exp_res$means_by_group_wide)
-
-# Example: view one pairwise difference table
-names(exp_res$pairwise_differences)
-#> [1] "Female_vs_Male"
-head(exp_res$pairwise_differences[[1]])
-
-# Visualise feature specialisation
-if (!is.null(exp_res$difference_plot)) print(exp_res$difference_plot)
-if (!is.null(exp_res$multi_group_plot)) print(exp_res$multi_group_plot)
-
-## -----------------------------------------------------------------------------
-# Generate and print the Sankey plot
-p <- plot_sankey(
-  prepared_data  = prepared,       # from prepare_data()
-  gnn_results    = trained_model,  # from train_gnn()
-  expert_results = exp_res,        # from analyse_experts()
-  verbose        = TRUE
-)
-
-print(p)
-
-
-## ----f360_export, eval = FALSE, message = FALSE-------------------------------
-# export_f360_csv(
-#   gnn_results       = trained_model,   # from train_gnn()
-#   prepared_data     = prepared,        # from prepare_data()
-#   path              = "outputs/fairness360_input.csv",
-#   include_gate_cols = TRUE,            # include expert routing probabilities
-#   threshold         = 0.5,             # classification threshold for binary outcome
-#   verbose           = TRUE
-# )
+## ----cont, eval = has_torch---------------------------------------------------
+set.seed(7)
+n <- 1200
+g2 <- sample(0:2, n, replace = TRUE, prob = c(0.6, 0.25, 0.15))
+X2 <- cbind(x1 = rnorm(n) + 0.6 * g2, x2 = rnorm(n), x3 = rnorm(n))
+y2 <- X2[, 1] + 0.5 * X2[, 2]^2 + rnorm(n)
+fit2 <- fairgate(X2, y2, g2, family = "gaussian", reference_group = 0,
+                 base_learner = "nn", signal_learner = "nn",
+                 base_tune_args = list(n_search = 3, grid = list(epochs = 40L)),
+                 n_draws = 3, epochs = 40, interval_reps = 0)
+fit2
 

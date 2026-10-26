@@ -7,216 +7,180 @@ vignette: >
   %\VignetteEncoding{UTF-8}
 ---
 
-```{r, include=FALSE}
-knitr::opts_chunk$set(
-  collapse = TRUE,
-  comment = "#>",
-  fig.width = 7,
-  fig.height = 5,
-  error = TRUE 
-)
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.width = 6, fig.height = 4)
+has_torch <- requireNamespace("torch", quietly = TRUE) &&
+  isTRUE(tryCatch(torch::torch_is_installed(), error = function(e) FALSE))
+has_xgb <- requireNamespace("xgboost", quietly = TRUE) &&
+  utils::packageVersion("xgboost") >= "3.1.0"
+run_all <- has_torch && has_xgb
+if (has_torch) torch::torch_set_num_threads(1L)
 ```
 
-# 1. Introduction
+fairGATE corrects an existing prediction model so that its errors are spread
+more evenly across protected groups, and reports for every person how far the
+prediction was moved and how stable that adjustment is. This vignette walks
+through the method on the Adult income sample shipped with the package (1,000
+people from the UCI Adult data; outcome: income above USD 50,000; protected
+attribute: sex), then shows a continuous outcome on simulated data with the
+neural-network base learner.
 
-The **fairGATE** package provides a complete pipeline for training and evaluating a Gated Neural Network (GNN) designed to mitigate demographic bias in predictive modelling. The package implements a fairness-aware GNN that uses a custom loss function to enforce the *Equalized Odds* fairness criterion by minimising the variance in True Positive and False Positive Rates across subgroups.
+The code chunks that fit models need the suggested packages torch (with its
+LibTorch backend) and xgboost. `r if (run_all) "Both were available when this vignette was built, so every chunk was run." else "They were not available when this vignette was built, so the model-fitting chunks are shown but not run."`
 
-This vignette demonstrates the full workflow using the GENDEP dataset to predict antidepressant response, focusing on fairness across gender subgroups.
+## Data
 
-# 2. The fairGATE Workflow
-
-The package is built around a logical sequence of functions:
-
--   `prepare_data()`: Cleans and prepares the input data.\
--   `train_gnn()`: Trains the Gated Neural Network.\
--   `analyse_gnn_results()`: Conducts performance and gate analysis.\
--   `analyse_experts()`: Performs analysis of expert specialisation.\
--   `plot_sankey()`: Visualises the model's patient routing behaviour.
-
-## 2.1. Loading Data
-
-First, we load the necessary libraries and the dataset.
-
-We use a small in-package sample of the UCI Adult dataset. Outcome is \*\*income\*\* (1 = \>50K, 0 = ≤50K); protected attribute is \*\*sex\*\*.
-
-```{r}
+```{r data}
 library(fairGATE)
-library(dplyr)
-library(readxl)
-
-# Loading the UCI Adult Dataset
-
 data("adult_ready_small", package = "fairGATE")
-adult_data <- adult_ready_small
-
-adult <- adult_data %>%
-  mutate(
-    across(where(is.character), ~ trimws(.x)),
-    income = as.integer(income)
-  )
+d <- adult_ready_small
+y <- d$income
+group <- as.integer(d$sex == "Female")        # 0 = male (reference), 1 = female
+X <- as.matrix(d[, setdiff(names(d), c("income", "sex"))])
+dim(X)
+table(sex = group, income = y)
 ```
 
-## 2.2. Step 1: Prepare the Data
+The protected attribute is kept out of `X`: fairGATE uses it only in the
+fairness objective, in the target of the disparity signal and in evaluation.
 
-We use `prepare_data()` to process the raw data for the Male/Female analysis.
+## Step 1: a cross-fitted base learner
 
-```{r}
+The base learner is any accurate model fitted without the protected
+attribute. `fairgate_base_learner()` fits XGBoost or a neural network and
+cross-fits it: training rows receive 5-fold out-of-fold scores, held-out rows
+the prediction of a fit on all training rows.
 
-# Dropping unwanted cols (i.e. numeric cols and those with high multicolinearity)
-cols_to_drop <- c("subjectid", "Row.names")
-
-#  Ensure to perform other preprocessing steps such as one-hot endoing etc
-
-# Fully prepared data goes here
-
-prepared <- fairGATE::prepare_data(
-  data          = adult,
-  outcome_var   = "income",
-  group_var     = "sex",
-  cols_to_remove= cols_to_drop
-)
+```{r base, eval = has_xgb}
+set.seed(2024)
+test <- sort(sample(nrow(X), 200))
+train <- setdiff(seq_len(nrow(X)), test)
+b <- fairgate_base_learner(X, y, "binomial", train = train, test = test,
+                           base_learner = "xgboost",
+                           params = list(nrounds = 150, eta = 0.05, max_depth = 3))
+b
 ```
 
+With `params = NULL` the hyperparameters are tuned first on an inner split by
+`fairgate_tune_base_learner()`; the default grids are listed by
+`fairgate_base_grid("xgboost")` and `fairgate_base_grid("nn")`.
 
-```{r, include = FALSE}
-# --- Safety block: clean any non-finite or zero-variance columns before training ---
+How unequal are the base learner's errors? `fairgate_group_disparity()`
+reports the average odds difference (the mean of the true- and false-positive
+rate gaps) at the prevalence-matched threshold, which flags positive the same
+share of people as the training prevalence.
 
-X <- prepared$X
+```{r base-disp, eval = has_xgb}
+thr <- stats::quantile(b$test, 1 - mean(y[train]), names = FALSE)
+fairgate_group_disparity(y[test], b$test, group[test], reference = 0,
+                         family = "binomial", threshold = thr)$per_group
+```
 
-fix_col <- function(x) {
-  x[!is.finite(x)] <- NA
-  if (all(is.na(x))) return(rep(0, length(x)))
-  x[is.na(x)] <- stats::median(x, na.rm = TRUE)
-  x
+## Step 2: fairGATE in one call
+
+`fairgate()` fits the base learner, the cross-fitted disparity signal,
+searches the configuration space on an inner split, selects the configuration
+with the smallest worst-group disparity among those within 0.01 of the best
+validation AUC, and fits it with per-person stability intervals. The defaults
+are the full protocol of the accompanying study (48 configurations, up to 300
+epochs, 10 bootstrap replicates). To keep this vignette fast we search 4
+configurations with at most 60 epochs and 3 replicates.
+
+```{r fit, eval = run_all}
+fit <- fairgate(X, y, group, family = "binomial", reference_group = 0,
+                splits = list(list(train = train, test = test)),
+                base_params = list(nrounds = 150, eta = 0.05, max_depth = 3),
+                n_draws = 4, epochs = 60, interval_reps = 3, interval_epochs = 5)
+fit
+```
+
+With only 1,000 people, women with high income are too few for the
+minimum-cell rule of the study (at least 10 expected positives and negatives
+per held-out set), so `fairgate()` warns and takes the worst group over all
+groups. Missing values (24 people have no recorded country of birth) are
+imputed with training-row medians inside every fit.
+
+The search table shows each configuration's validation AUC and worst-group
+disparity, and which one the rule selected.
+
+```{r search, eval = run_all}
+fit$search[, c("config_id", "coupling", "penalty", "lambda", "intervention_cost",
+               "perf", "worst", "selected")]
+```
+
+Disparity before and after the correction, on the held-out rows:
+
+```{r after, eval = run_all}
+p <- fit$predictions
+cmp <- function(score) {
+  t <- stats::quantile(score, 1 - mean(y[train]), names = FALSE)
+  fairgate_group_disparity(p$y, score, p$group, reference = 0,
+                           family = "binomial", threshold = t)$worst
 }
-
-# Replace any non-finite values
-bad <- colSums(!is.finite(X)) > 0
-if (any(bad)) X[, bad] <- apply(X[, bad, drop = FALSE], 2, fix_col)
-
-# Drop zero-variance columns (these can cause NaNs on scaling)
-zv <- apply(X, 2, function(v) sd(v, na.rm = TRUE) == 0)
-if (any(zv)) X <- X[, !zv, drop = FALSE]
-
-# Update prepared object
-prepared$X <- X
-prepared$feature_names <- colnames(X)
-
-# Quick sanity check
-stopifnot(sum(!is.finite(prepared$X)) == 0, ncol(prepared$X) > 0)
+c(base = cmp(p$base), fairGATE = cmp(p$pred))
 ```
 
-## 2.3. Train a small demo model
+With 200 held-out people and one partition these numbers are noisy; the
+study compares methods over 50 partitions with paired tests.
 
-```{r train-demo, results='hide', message=FALSE, warning=FALSE}
-# Train a small Gated Neural Network
-trained_model <- fairGATE::train_gnn(
-  prepared_data = prepared,
-  run_tuning    = FALSE,     # skip tuning for speed
-  best_params   = list(
-    lr = 0.01,
-    hidden_dim = 16,
-    dropout_rate = 0.1,
-    lambda = 0.0,
-    temperature = 1.0
-  ),
-  num_repeats   = 2,         # very short repeated split
-  epochs        = 20,        # fast CRAN-safe runtime
-  verbose       = FALSE
-)
+## Step 3: who was moved, and how reliably
+
+`fairgate_export()` returns one row per held-out person: base score,
+corrected score, adjustment, the weight left on the base learner, the routing
+weights, and the bootstrap interval of the adjustment.
+
+```{r export, eval = run_all}
+ex <- fairgate_export(fit)
+head(ex[, c("row", "group", "base", "pred", "adjustment", "base_weight",
+            "adj_lo", "adj_hi", "interval_excludes_zero")])
 ```
 
-## 2.4. Step 3: Analyse Basic Performance and Gates
+Summaries by group show how the correction is distributed:
 
-With the results loaded, we run `analyse_gnn_results()` to generate all the standard performance plots and gate analyses.
-
-```{r}
-
-# Run basic analysis
-basic_analyses <- analyse_gnn_results(
-  gnn_results = trained_model,
-  prepared_data = prepared
-)
-
-# --- View all plots from the basic analysis ---
-cat("## ROC Curve\n")
-print(basic_analyses$roc_plot)
-
-cat("\n## Calibration Plot\n")
-print(basic_analyses$calibration_plot)
-
-cat("\n## Gate Weight Distribution\n")
-print(basic_analyses$gate_density_plot)
-
-cat("\n## Gate Entropy Distribution\n")
-print(basic_analyses$entropy_density_plot)
+```{r by-group, eval = run_all}
+aggregate(cbind(abs_adjustment = abs(adjustment), base_weight,
+                stable = interval_excludes_zero) ~ group, data = ex, FUN = mean)
 ```
 
-## 2.5. Step 4: Analyse Expert Specialisation
+The intervals come from a small number of warm-started bootstrap replicates
+and are not calibrated; they rank adjustments by stability rather than give
+coverage. To write the export to a file use
+`fairgate_export(fit, file.path(tempdir(), "fairgate_export.csv"))`.
 
-Now, we use `analyse_experts()` to investigate how the different expert networks have specialised their learning.
+## A continuous outcome with the neural-network base learner
 
-The `analyse_experts()` function summarises expert weights per subgroup, compares mean importance across groups, and produces difference or multi-group plots.
+For a continuous outcome the fairness criterion is the conditional mean
+prediction difference within outcome strata, in outcome standard deviations.
+Here the base learner is a torch multilayer perceptron, tuned on a small grid.
 
-
-```{r}
-exp_res <- analyse_experts(
-  gnn_results     = trained_model,   # from train_gnn()
-  prepared_data   = prepared,        # from prepare_data()
-  top_n_features  = 15,              # number of top features to visualise
-  verbose         = TRUE
-)
-
-# View the main objects returned
-names(exp_res)
-#> [1] "all_weights"          "means_by_group_wide" 
-#> [3] "pairwise_differences" "difference_plot"     
-#> [5] "multi_group_plot"     "top_features_multi"
-
-# View first few feature importances
-head(exp_res$means_by_group_wide)
-
-# Example: view one pairwise difference table
-names(exp_res$pairwise_differences)
-#> [1] "Female_vs_Male"
-head(exp_res$pairwise_differences[[1]])
-
-# Visualise feature specialisation
-if (!is.null(exp_res$difference_plot)) print(exp_res$difference_plot)
-if (!is.null(exp_res$multi_group_plot)) print(exp_res$multi_group_plot)
+```{r cont, eval = has_torch}
+set.seed(7)
+n <- 1200
+g2 <- sample(0:2, n, replace = TRUE, prob = c(0.6, 0.25, 0.15))
+X2 <- cbind(x1 = rnorm(n) + 0.6 * g2, x2 = rnorm(n), x3 = rnorm(n))
+y2 <- X2[, 1] + 0.5 * X2[, 2]^2 + rnorm(n)
+fit2 <- fairgate(X2, y2, g2, family = "gaussian", reference_group = 0,
+                 base_learner = "nn", signal_learner = "nn",
+                 base_tune_args = list(n_search = 3, grid = list(epochs = 40L)),
+                 n_draws = 3, epochs = 40, interval_reps = 0)
+fit2
 ```
 
-## 2.6. Step 5: Visualise Patient Routing with a Sankey Plot
+## Working with the building blocks
 
-We can use `plot_sankey()` to create the key visualisation from the research paper, showing how patients are routed through the model.
+The one-call wrapper is built from exported functions that can be used
+separately:
 
-The Sankey shows how patients flow from actual subgroup -> assigned expert.
-It auto-derives subgroup labels from `prepared` and subject IDs from `trained_model`.
+* `fairgate_base_learner()` and `fairgate_tune_base_learner()` for base scores
+  per partition (for example to compare base learners);
+* `train_gnn()` with `base_score = ` and `coupling = "residual"` or
+  `"expert"` to correct base scores computed elsewhere;
+* `fairgate_disparity_target()` for the disparity signal's target;
+* `fairgate_group_disparity()` for per-group and worst-group disparity;
+* `analyse_experts()`, `analyse_gnn_results()` and `plot_sankey()` for
+  routing and expert analyses, and `export_f360_csv()` for the AI Fairness 360
+  toolkit.
 
-```{r}
-# Generate and print the Sankey plot
-p <- plot_sankey(
-  prepared_data  = prepared,       # from prepare_data()
-  gnn_results    = trained_model,  # from train_gnn()
-  expert_results = exp_res,        # from analyse_experts()
-  verbose        = TRUE
-)
-
-print(p)
-
-```
-
-## 2.7. (Optional) Export data for Fairness 360 or external fairness analysis
-
-The export_f360() function writes a clean plug-and-play CSV for use in IBM Fairness 360, containing columns for subject IDs, true labels, predicted probabilities, and the sensitive attribute. It can also include gate probabilities if desired.
-
-```{r f360_export, eval = FALSE, message = FALSE}
-export_f360_csv(
-  gnn_results       = trained_model,   # from train_gnn()
-  prepared_data     = prepared,        # from prepare_data()
-  path              = "outputs/fairness360_input.csv",
-  include_gate_cols = TRUE,            # include expert routing probabilities
-  threshold         = 0.5,             # classification threshold for binary outcome
-  verbose           = TRUE
-)
-```
+For reproducible neural-network fits call `torch::torch_set_num_threads(1)`
+before fitting; with several threads the order of floating-point reductions
+can change between runs.
